@@ -19,7 +19,9 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -38,6 +40,7 @@ import androidx.lifecycle.Lifecycle
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 
@@ -217,7 +220,8 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         showEditor(
                             Card(
-                                label = read.scheme,
+                                bank = bankForBin(read.number),
+                                label = read.product,
                                 number = read.number,
                                 expiry = read.expiry,
                                 holder = read.holder,
@@ -307,7 +311,17 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(24), 0, 0)
             })
         }
-        cards.forEach { card -> listContainer.addView(cardRow(card)) }
+        // Group by owner; cards without an owner come last.
+        cards.groupBy { it.owner.trim() }
+            .toSortedMap(compareBy<String>({ it.isEmpty() }, { it.lowercase() }))
+            .forEach { (owner, ownerCards) ->
+                listContainer.addView(TextView(this).apply {
+                    text = owner.ifEmpty { "No owner" }
+                    setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge)
+                    setPadding(0, dp(16), 0, 0)
+                })
+                ownerCards.sortedBy { it.title().lowercase() }.forEach { card -> listContainer.addView(cardRow(card)) }
+            }
     }
 
     private fun cardRow(card: Card): View {
@@ -319,7 +333,11 @@ class MainActivity : AppCompatActivity() {
                 setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium)
             })
             addView(TextView(context).apply {
-                text = listOf(card.masked(), card.expiry.takeIf { it.isNotBlank() }?.let { "exp $it" })
+                text = listOf(
+                    card.masked(),
+                    card.expiry.takeIf { it.isNotBlank() }?.let { "exp $it" },
+                    card.rewards.takeIf { it.isNotBlank() },
+                )
                     .filterNotNull()
                     .joinToString("   ")
                 setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
@@ -364,10 +382,14 @@ class MainActivity : AppCompatActivity() {
             }
             body.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
+        row("Owner", card.owner)
+        row("Bank", card.bank)
+        row("Card", card.label)
         row("Number", card.grouped())
         row("Expiry", card.expiry)
         row("Name on card", card.holder)
         row("CVV", card.cvv, secret = true)
+        row("Rewards", card.rewards)
         row("Network", card.scheme)
         row("Note", card.note)
 
@@ -396,13 +418,33 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), 0)
         }
-        val label = field(form, "Label (e.g. Visa Gold)", card.label, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        val owner = dropdownField(form, "Owner", card.owner, suggestions { listOf(it.owner, it.holder) })
+        val bank = dropdownField(form, "Bank", card.bank, suggestions { listOf(it.bank) })
+        val label = dropdownField(
+            form, "Card (e.g. Visa Gold)", card.label,
+            (listOf(card.label) + suggestions { listOf(it.label) }).filter { it.isNotBlank() }.distinct(),
+        )
         val number = field(form, "Card number", card.grouped(), InputType.TYPE_CLASS_NUMBER)
         val expiry = field(form, "Expiry (MM/YY)", card.expiry, InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE)
         val holder = field(form, "Name on card", card.holder, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS)
         val cvv = field(form, "CVV (not on the chip, type it in)", card.cvv, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        val rewards = dropdownField(
+            form, "Rewards category", card.rewards,
+            (suggestions { listOf(it.rewards) } + Card.COMMON_REWARDS).distinctBy { it.lowercase() },
+        )
         val note = field(form, "Note", card.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
         number.second.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789 ")
+        // Fill in the bank from earlier cards with the same first 6 digits.
+        number.second.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (bank.second.text.isNullOrBlank()) {
+                    val guess = bankForBin(s.toString().filter { it.isDigit() })
+                    if (guess.isNotEmpty()) setDropdownText(bank.second, guess)
+                }
+            }
+        })
 
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(if (isNew) "Save card" else "Edit card")
@@ -431,11 +473,15 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val updated = card.copy(
+                    owner = owner.second.text.toString().trim(),
+                    bank = bank.second.text.toString().trim(),
+                    scheme = Card.detectScheme(digits).ifBlank { card.scheme },
                     label = label.second.text.toString().trim(),
                     number = digits,
                     expiry = exp,
                     holder = holder.second.text.toString().trim(),
                     cvv = cvvText,
+                    rewards = rewards.second.text.toString().trim(),
                     note = note.second.text.toString().trim(),
                 )
                 val newList = if (isNew) cards + updated else cards.map { if (it.id == updated.id) updated else it }
@@ -452,7 +498,38 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Helpers ----------
 
-    private fun field(parent: LinearLayout, hint: String, value: String, inputType: Int): Pair<TextInputLayout, TextInputEditText> {
+    /** Distinct non-blank values from saved cards, for dropdown suggestions. */
+    private fun suggestions(pick: (Card) -> List<String>): List<String> =
+        cards.flatMap(pick).map { it.trim() }.filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
+
+    /** Bank of a saved card with the same first 6 digits, or "". */
+    private fun bankForBin(digits: String): String {
+        if (digits.length < 6) return ""
+        val bin = digits.take(6)
+        return cards.firstOrNull { it.bin() == bin && it.bank.isNotBlank() }?.bank.orEmpty()
+    }
+
+    /** A text field with a dropdown of earlier answers. You can still type anything. */
+    private fun dropdownField(parent: LinearLayout, hint: String, value: String, options: List<String>): Pair<TextInputLayout, EditText> {
+        val layout = TextInputLayout(this)
+        layout.hint = hint
+        val edit = MaterialAutoCompleteTextView(layout.context)
+        edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        edit.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, options))
+        edit.threshold = 1
+        edit.setText(value, false)
+        layout.addView(edit)
+        if (options.isNotEmpty()) layout.endIconMode = TextInputLayout.END_ICON_DROPDOWN_MENU
+        parent.addView(layout, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        return layout to edit
+    }
+
+    private fun setDropdownText(edit: EditText, text: String) {
+        if (edit is MaterialAutoCompleteTextView) edit.setText(text, false) else edit.setText(text)
+    }
+
+    private fun field(parent: LinearLayout, hint: String, value: String, inputType: Int): Pair<TextInputLayout, EditText> {
         val layout = TextInputLayout(this)
         layout.hint = hint
         val edit = TextInputEditText(layout.context)

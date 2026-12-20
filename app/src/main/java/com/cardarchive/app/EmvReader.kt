@@ -14,6 +14,7 @@ data class ReadResult(
     val expiry: String,
     val holder: String,
     val scheme: String,
+    val product: String,
 )
 
 /** Reads the public chip data of a contactless payment card. Never reads the CVV (it isn't on the chip). */
@@ -57,9 +58,17 @@ object EmvReader {
             val holder = listOfNotNull(card.holderFirstname, card.holderLastname)
                 .joinToString(" ")
                 .trim()
-            val scheme = card.type?.getName().orEmpty()
+            val scheme = Card.detectScheme(number).ifBlank { card.type?.getName().orEmpty() }
+            // The chip's application label, e.g. "VISA DEBIT" -> "Visa Debit". Rarely includes the bank.
+            val product = card.applications
+                ?.mapNotNull { it.applicationLabel?.trim() }
+                ?.firstOrNull { it.isNotEmpty() }
+                ?.lowercase(Locale.ROOT)
+                ?.split(Regex("\\s+"))
+                ?.joinToString(" ") { word -> word.replaceFirstChar { it.titlecase(Locale.ROOT) } }
+                .orEmpty()
 
-            return ReadResult(number, expiry, holder, scheme)
+            return ReadResult(number, expiry, holder, scheme, product)
         }
     }
 }
