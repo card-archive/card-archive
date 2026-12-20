@@ -22,4 +22,5 @@ The signing key is `signing/release.p12`, encrypted with AES-256. Its password i
 
 - If you remove your phone's screen lock, Android deletes the key and the saved cards can't be opened any more.
 - Uninstalling the app deletes the cards. Keep a copy in your password manager too.
+- Bank suggestions come from [binlist-data](https://github.com/iannuttall/binlist-data) by Ian Nuttall, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), reduced to the columns the app needs (`app/src/main/assets/bins.tsv.gz`). They're only suggestions and may be out of date.
 - Chip reading uses [EMV-NFC-Paycard-Enrollment](https://github.com/devnied/EMV-NFC-Paycard-Enrollment) (Apache 2.0).

@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         // Hide the app's content from screenshots, screen recording and the recent-apps preview.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         store = CardStore(this)
+        BinDatabase.preload(this)
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
         setContentView(buildUi())
         render()
@@ -220,7 +221,6 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         showEditor(
                             Card(
-                                bank = bankForBin(read.number),
                                 label = read.product,
                                 number = read.number,
                                 expiry = read.expiry,
@@ -281,6 +281,10 @@ class MainActivity : AppCompatActivity() {
             addView(addButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(ScrollView(context).apply { addView(listContainer) },
                 LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+            addView(TextView(context).apply {
+                text = "Bank suggestions: binlist-data by Ian Nuttall, CC BY 4.0. Suggestions may be out of date."
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
         root.addView(contentView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
@@ -421,10 +425,29 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(24), dp(8), dp(24), 0)
         }
         val owner = dropdownField(form, "Owner", card.owner, suggestions { listOf(it.owner, it.holder) })
-        val bank = dropdownField(form, "Bank", card.bank, suggestions { listOf(it.bank) })
+        val initialBin = BinDatabase.lookup(this, card.number)
+        val initialBank = bankSuggestion(card.number)
+        val bank = dropdownField(
+            form, "Bank", card.bank,
+            (listOf(initialBank) + suggestions { listOf(it.bank) }).filter { it.isNotBlank() }.distinctBy { it.lowercase() },
+        )
+        // "Suggested: …" line under Bank. Only fills the field when you tap it.
+        val bankHint = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge)
+            setTextColor(com.google.android.material.color.MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary))
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+            isClickable = true
+            visibility = View.GONE
+        }
+        form.addView(bankHint, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val productGuess = initialBin?.let {
+            listOf(Card.detectScheme(card.number).ifBlank { card.scheme }, it.level, it.type)
+                .filter { part -> part.isNotBlank() }.distinct().joinToString(" ")
+        }.orEmpty()
         val label = dropdownField(
             form, "Card (e.g. Visa Gold)", card.label,
-            (listOf(card.label) + suggestions { listOf(it.label) }).filter { it.isNotBlank() }.distinct(),
+            (listOf(card.label, productGuess) + suggestions { listOf(it.label) })
+                .filter { it.isNotBlank() }.distinctBy { it.lowercase() },
         )
         val number = field(form, "Card number", card.grouped(), InputType.TYPE_CLASS_NUMBER)
         val expiry = field(form, "Expiry (MM/YY)", card.expiry, InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE)
@@ -440,17 +463,25 @@ class MainActivity : AppCompatActivity() {
         renewal.second.setOnClickListener { pickDate(renewal.second) }
         val note = field(form, "Note", card.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
         number.second.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789 ")
-        // Fill in the bank from earlier cards with the same first 6 digits.
-        number.second.addTextChangedListener(object : android.text.TextWatcher {
+        fun refreshBankHint() {
+            val guess = bankSuggestion(number.second.text.toString().filter { it.isDigit() })
+            val current = bank.second.text.toString().trim()
+            if (guess.isEmpty() || guess.equals(current, ignoreCase = true)) {
+                bankHint.visibility = View.GONE
+            } else {
+                bankHint.text = "Suggested: $guess (tap to use)"
+                bankHint.setOnClickListener { setDropdownText(bank.second, guess); refreshBankHint() }
+                bankHint.visibility = View.VISIBLE
+            }
+        }
+        val hintWatcher = object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: android.text.Editable?) {
-                if (bank.second.text.isNullOrBlank()) {
-                    val guess = bankForBin(s.toString().filter { it.isDigit() })
-                    if (guess.isNotEmpty()) setDropdownText(bank.second, guess)
-                }
-            }
-        })
+            override fun afterTextChanged(s: android.text.Editable?) = refreshBankHint()
+        }
+        number.second.addTextChangedListener(hintWatcher)
+        bank.second.addTextChangedListener(hintWatcher)
+        refreshBankHint()
 
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(if (isNew) "Save card" else "Edit card")
@@ -509,6 +540,10 @@ class MainActivity : AppCompatActivity() {
     private fun suggestions(pick: (Card) -> List<String>): List<String> =
         cards.flatMap(pick).map { it.trim() }.filter { it.isNotEmpty() }
             .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
+
+    /** Suggested bank: your own earlier card with the same first 6 digits first, else the offline database. */
+    private fun bankSuggestion(digits: String): String =
+        bankForBin(digits).ifEmpty { BinDatabase.lookup(this, digits)?.bank.orEmpty() }
 
     /** Bank of a saved card with the same first 6 digits, or "". */
     private fun bankForBin(digits: String): String {
