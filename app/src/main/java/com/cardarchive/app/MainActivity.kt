@@ -336,7 +336,6 @@ class MainActivity : AppCompatActivity() {
             })
         }
         shown.forEach { card -> listContainer.addView(cardRow(card)) }
-            }
     }
 
     private fun cardRow(card: Card): View {
