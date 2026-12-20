@@ -1,0 +1,510 @@
+package com.cardarchive.app
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Typeface
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.provider.Settings
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.UserNotAuthenticatedException
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var store: CardStore
+    private var cards: List<Card> = emptyList()
+    private var unlocked = false
+    private var authInProgress = false
+    private var nfcAdapter: NfcAdapter? = null
+    private var openDialog: AlertDialog? = null
+    private val handler = Handler(Looper.getMainLooper())
+
+    private lateinit var lockedView: View
+    private lateinit var contentView: View
+    private lateinit var statusText: TextView
+    private lateinit var listContainer: LinearLayout
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        // Hide the app's content from screenshots, screen recording and the recent-apps preview.
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        store = CardStore(this)
+        nfcAdapter = NfcAdapter.getDefaultAdapter(this)
+        setContentView(buildUi())
+        render()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        render()
+        if (unlocked) {
+            enableReader()
+        } else {
+            handler.post {
+                if (!unlocked && !authInProgress && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    authenticate { unlockAndLoad() }
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        disableReader()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Lock whenever the app leaves the screen, except while the system PIN screen is showing.
+        if (!authInProgress && !isChangingConfigurations) lock()
+    }
+
+    // ---------- Locking ----------
+
+    private fun lock() {
+        unlocked = false
+        cards = emptyList()
+        openDialog?.dismiss()
+        openDialog = null
+        render()
+    }
+
+    private fun authenticate(onSuccess: () -> Unit) {
+        val authenticators = BIOMETRIC_STRONG or DEVICE_CREDENTIAL
+        if (BiometricManager.from(this).canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            showMessage(
+                "Screen lock needed",
+                "Set up a screen lock (PIN, pattern, password or fingerprint) in Settings first. It's what encrypts and protects your cards.",
+            )
+            return
+        }
+        authInProgress = true
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    authInProgress = false
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    authInProgress = false
+                    render()
+                }
+            },
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Card Archive")
+                .setAllowedAuthenticators(authenticators)
+                .build(),
+        )
+    }
+
+    private fun unlockAndLoad() {
+        try {
+            cards = store.load()
+            unlocked = true
+            render()
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) enableReader()
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            offerWipe()
+        } catch (e: UserNotAuthenticatedException) {
+            showMessage("Unlock failed", "Please try unlocking again.")
+        } catch (e: Exception) {
+            showMessage("Couldn't open your cards", e.message ?: e.toString())
+        }
+    }
+
+    private fun offerWipe() {
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Saved cards can't be opened")
+                .setMessage(
+                    "The encryption key was reset by Android, usually because the screen lock was removed. " +
+                        "The saved cards can't be recovered. Delete them and start fresh?",
+                )
+                .setPositiveButton("Delete and start fresh") { _, _ ->
+                    store.wipe()
+                    cards = emptyList()
+                    unlocked = true
+                    render()
+                    enableReader()
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    // ---------- Saving ----------
+
+    private fun persist(newCards: List<Card>, onDone: () -> Unit = {}) {
+        try {
+            store.save(newCards)
+            cards = newCards
+            render()
+            onDone()
+        } catch (e: UserNotAuthenticatedException) {
+            // The unlock window ran out; ask again, then retry the save.
+            authenticate { persist(newCards, onDone) }
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            offerWipe()
+        } catch (e: Exception) {
+            showMessage("Couldn't save", e.message ?: e.toString())
+        }
+    }
+
+    // ---------- NFC ----------
+
+    private fun enableReader() {
+        if (!unlocked) return
+        nfcAdapter?.enableReaderMode(
+            this,
+            { tag -> onTag(tag) },
+            NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+            null,
+        )
+    }
+
+    private fun disableReader() {
+        runCatching { nfcAdapter?.disableReaderMode(this) }
+    }
+
+    /** Called on a background thread when a card is tapped. */
+    private fun onTag(tag: Tag) {
+        val result = runCatching { EmvReader.read(tag) }
+        runOnUiThread {
+            if (!unlocked) return@runOnUiThread
+            result
+                .onSuccess { read ->
+                    val existing = cards.firstOrNull { it.number == read.number }
+                    if (existing != null) {
+                        toast("Already saved as \"${existing.title()}\"")
+                        showDetails(existing)
+                    } else {
+                        showEditor(
+                            Card(
+                                label = read.scheme,
+                                number = read.number,
+                                expiry = read.expiry,
+                                holder = read.holder,
+                                scheme = read.scheme,
+                            ),
+                            isNew = true,
+                        )
+                    }
+                }
+                .onFailure { toast(it.message ?: "Couldn't read that card. Try again.") }
+        }
+    }
+
+    // ---------- Screens ----------
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        root.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall)
+        })
+
+        lockedView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(TextView(context).apply {
+                text = "Locked"
+                gravity = Gravity.CENTER
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium)
+            })
+            addView(MaterialButton(context).apply {
+                text = "Unlock"
+                setOnClickListener { if (!authInProgress) authenticate { unlockAndLoad() } }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER
+                topMargin = dp(16)
+            })
+        }
+        root.addView(lockedView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+
+        statusText = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            setOnClickListener {
+                if (nfcAdapter?.isEnabled == false) startActivity(Intent(Settings.ACTION_NFC_SETTINGS))
+            }
+        }
+        val addButton = MaterialButton(this).apply {
+            text = "Add card manually"
+            setOnClickListener { showEditor(Card(), isNew = true) }
+        }
+        listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        contentView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+            addView(addButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            addView(ScrollView(context).apply { addView(listContainer) },
+                LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+        }
+        root.addView(contentView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(dp(16) + bars.left, dp(16) + bars.top, dp(16) + bars.right, dp(16) + bars.bottom)
+            insets
+        }
+        return root
+    }
+
+    private fun render() {
+        lockedView.visibility = if (unlocked) View.GONE else View.VISIBLE
+        contentView.visibility = if (unlocked) View.VISIBLE else View.GONE
+
+        val adapter = nfcAdapter
+        statusText.text = when {
+            adapter == null -> "This phone has no NFC, so add cards manually."
+            !adapter.isEnabled -> "NFC is off. Tap here to turn it on, then hold a card to the back of the phone."
+            else -> "Hold a card against the back of the phone to add it."
+        }
+
+        listContainer.removeAllViews()
+        if (!unlocked) return
+        if (cards.isEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = "No cards yet."
+                setPadding(0, dp(24), 0, 0)
+            })
+        }
+        cards.forEach { card -> listContainer.addView(cardRow(card)) }
+    }
+
+    private fun cardRow(card: Card): View {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            addView(TextView(context).apply {
+                text = card.title()
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium)
+            })
+            addView(TextView(context).apply {
+                text = listOf(card.masked(), card.expiry.takeIf { it.isNotBlank() }?.let { "exp $it" })
+                    .filterNotNull()
+                    .joinToString("   ")
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            })
+        }
+        return MaterialCardView(this).apply {
+            addView(inner)
+            isClickable = true
+            setOnClickListener { showDetails(card) }
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+    }
+
+    private fun showDetails(card: Card) {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        fun row(label: String, value: String, secret: Boolean = false) {
+            if (value.isBlank()) return
+            val valueView = TextView(this).apply {
+                text = if (secret) "•••" else value
+                typeface = Typeface.MONOSPACE
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge)
+                if (secret) setOnClickListener { text = if (text == "•••") value else "•••" }
+            }
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(context).apply {
+                        text = if (secret) "$label (tap to show)" else label
+                        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium)
+                    })
+                    addView(valueView)
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(Button(context, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                    text = "Copy"
+                    setOnClickListener { copy(label, if (label == "Number") card.number else value) }
+                })
+            }
+            body.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+        row("Number", card.grouped())
+        row("Expiry", card.expiry)
+        row("Name on card", card.holder)
+        row("CVV", card.cvv, secret = true)
+        row("Network", card.scheme)
+        row("Note", card.note)
+
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle(card.title())
+                .setView(ScrollView(this).apply { addView(body) })
+                .setPositiveButton("Done", null)
+                .setNegativeButton("Edit") { _, _ -> showEditor(card, isNew = false) }
+                .setNeutralButton("Delete") { _, _ -> confirmDelete(card) },
+        )
+    }
+
+    private fun confirmDelete(card: Card) {
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Delete \"${card.title()}\"?")
+                .setMessage("This can't be undone.")
+                .setPositiveButton("Delete") { _, _ -> persist(cards.filter { it.id != card.id }) }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun showEditor(card: Card, isNew: Boolean) {
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        val label = field(form, "Label (e.g. Visa Gold)", card.label, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        val number = field(form, "Card number", card.grouped(), InputType.TYPE_CLASS_NUMBER)
+        val expiry = field(form, "Expiry (MM/YY)", card.expiry, InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE)
+        val holder = field(form, "Name on card", card.holder, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS)
+        val cvv = field(form, "CVV (not on the chip, type it in)", card.cvv, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        val note = field(form, "Note", card.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+        number.second.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789 ")
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(if (isNew) "Save card" else "Edit card")
+            .setView(ScrollView(this).apply { addView(form) })
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                listOf(number, expiry, cvv).forEach { it.first.error = null }
+
+                val digits = number.second.text.toString().filter { it.isDigit() }
+                if (!Card.luhnValid(digits)) {
+                    number.first.error = "That doesn't look like a valid card number"
+                    return@setOnClickListener
+                }
+                val exp = normalizeExpiry(expiry.second.text.toString())
+                if (exp == null) {
+                    expiry.first.error = "Use MM/YY, e.g. 07/29"
+                    return@setOnClickListener
+                }
+                val cvvText = cvv.second.text.toString().trim()
+                if (cvvText.isNotEmpty() && (cvvText.length !in 3..4 || cvvText.any { !it.isDigit() })) {
+                    cvv.first.error = "3 or 4 digits"
+                    return@setOnClickListener
+                }
+
+                val updated = card.copy(
+                    label = label.second.text.toString().trim(),
+                    number = digits,
+                    expiry = exp,
+                    holder = holder.second.text.toString().trim(),
+                    cvv = cvvText,
+                    note = note.second.text.toString().trim(),
+                )
+                val newList = if (isNew) cards + updated else cards.map { if (it.id == updated.id) updated else it }
+                persist(newList) {
+                    dialog.dismiss()
+                    toast(if (isNew) "Card saved" else "Card updated")
+                }
+            }
+        }
+        openDialog?.dismiss()
+        openDialog = dialog
+        dialog.show()
+    }
+
+    // ---------- Helpers ----------
+
+    private fun field(parent: LinearLayout, hint: String, value: String, inputType: Int): Pair<TextInputLayout, TextInputEditText> {
+        val layout = TextInputLayout(this)
+        layout.hint = hint
+        val edit = TextInputEditText(layout.context)
+        edit.inputType = inputType
+        edit.setText(value)
+        layout.addView(edit)
+        parent.addView(layout, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        return layout to edit
+    }
+
+    /** Accepts "0729", "07/29", "7/29" or blank. Returns "MM/YY", "" for blank, or null if invalid. */
+    private fun normalizeExpiry(raw: String): String? {
+        val text = raw.trim()
+        if (text.isEmpty()) return ""
+        val match = Regex("^(\\d{1,2})\\s*[/\\-.]?\\s*(\\d{2})$").find(text) ?: return null
+        val month = match.groupValues[1].toInt()
+        if (month !in 1..12) return null
+        return "%02d/%s".format(month, match.groupValues[2])
+    }
+
+    private fun copy(label: String, value: String) {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val clip = ClipData.newPlainText(CLIP_LABEL, value)
+        // Tells Android not to show the copied value in the clipboard preview.
+        clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        clipboard.setPrimaryClip(clip)
+        toast("$label copied. Clipboard clears in 60 s while the app is open.")
+        handler.removeCallbacks(clearClipboard)
+        handler.postDelayed(clearClipboard, 60_000)
+    }
+
+    private val clearClipboard = Runnable {
+        runCatching {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            if (clipboard.primaryClipDescription?.label == CLIP_LABEL) clipboard.clearPrimaryClip()
+        }
+    }
+
+    private fun showDialog(builder: MaterialAlertDialogBuilder) {
+        openDialog?.dismiss()
+        openDialog = builder.show()
+    }
+
+    private fun showMessage(title: String, message: String) {
+        showDialog(MaterialAlertDialogBuilder(this).setTitle(title).setMessage(message).setPositiveButton("OK", null))
+    }
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val CLIP_LABEL = "Card Archive"
+    }
+}

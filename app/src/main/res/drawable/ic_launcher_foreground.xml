@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A simple payment card with a chip, inside the 72dp safe zone of a 108dp adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- card body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,38 h48 a5,5 0 0 1 5,5 v24 a5,5 0 0 1 -5,5 h-48 a5,5 0 0 1 -5,-5 v-24 a5,5 0 0 1 5,-5 z" />
+    <!-- chip -->
+    <path
+        android:fillColor="#E0A93B"
+        android:pathData="M33,46 h10 a2,2 0 0 1 2,2 v7 a2,2 0 0 1 -2,2 h-10 a2,2 0 0 1 -2,-2 v-7 a2,2 0 0 1 2,-2 z" />
+    <!-- number line -->
+    <path
+        android:fillColor="#1F3B57"
+        android:pathData="M33,63 h30 v3 h-30 z" />
+    <!-- contactless waves -->
+    <path
+        android:strokeColor="#1F3B57"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M64,47 q3,4 0,8 M69,44 q5,7 0,14 M74,41 q7,10 0,20" />
+</vector>
