@@ -337,6 +337,7 @@ class MainActivity : AppCompatActivity() {
                     card.masked(),
                     card.expiry.takeIf { it.isNotBlank() }?.let { "exp $it" },
                     card.rewards.takeIf { it.isNotBlank() },
+                    card.renewal.takeIf { it.isNotBlank() }?.let { "renews ${card.renewalDisplay()}" },
                 )
                     .filterNotNull()
                     .joinToString("   ")
@@ -390,6 +391,7 @@ class MainActivity : AppCompatActivity() {
         row("Name on card", card.holder)
         row("CVV", card.cvv, secret = true)
         row("Rewards", card.rewards)
+        row("Renewal date", if (card.renewal.isBlank()) "" else card.renewalDisplay())
         row("Network", card.scheme)
         row("Note", card.note)
 
@@ -432,6 +434,10 @@ class MainActivity : AppCompatActivity() {
             form, "Rewards category", card.rewards,
             (suggestions { listOf(it.rewards) } + Card.COMMON_REWARDS).distinctBy { it.lowercase() },
         )
+        val renewal = field(form, "Renewal date (tap to pick)", card.renewal, InputType.TYPE_NULL)
+        renewal.second.isFocusable = false
+        renewal.second.isCursorVisible = false
+        renewal.second.setOnClickListener { pickDate(renewal.second) }
         val note = field(form, "Note", card.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
         number.second.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789 ")
         // Fill in the bank from earlier cards with the same first 6 digits.
@@ -482,6 +488,7 @@ class MainActivity : AppCompatActivity() {
                     holder = holder.second.text.toString().trim(),
                     cvv = cvvText,
                     rewards = rewards.second.text.toString().trim(),
+                    renewal = renewal.second.text.toString().trim(),
                     note = note.second.text.toString().trim(),
                 )
                 val newList = if (isNew) cards + updated else cards.map { if (it.id == updated.id) updated else it }
@@ -523,6 +530,23 @@ class MainActivity : AppCompatActivity() {
         if (options.isNotEmpty()) layout.endIconMode = TextInputLayout.END_ICON_DROPDOWN_MENU
         parent.addView(layout, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         return layout to edit
+    }
+
+    /** Date picker that writes yyyy-MM-dd into the field; "Clear" empties it. */
+    private fun pickDate(edit: EditText) {
+        val calendar = java.util.Calendar.getInstance()
+        runCatching {
+            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(edit.text.toString())
+        }.getOrNull()?.let { calendar.time = it }
+        val picker = android.app.DatePickerDialog(
+            this,
+            { _, year, month, day -> edit.setText("%04d-%02d-%02d".format(year, month + 1, day)) },
+            calendar.get(java.util.Calendar.YEAR),
+            calendar.get(java.util.Calendar.MONTH),
+            calendar.get(java.util.Calendar.DAY_OF_MONTH),
+        )
+        picker.setButton(android.content.DialogInterface.BUTTON_NEUTRAL, "Clear") { _, _ -> edit.setText("") }
+        picker.show()
     }
 
     private fun setDropdownText(edit: EditText, text: String) {

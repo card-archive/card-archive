@@ -15,6 +15,8 @@ data class Card(
     val cvv: String = "",
     val scheme: String = "",
     val rewards: String = "",
+    /** yyyy-MM-dd, e.g. when the annual fee renews. */
+    val renewal: String = "",
     val note: String = "",
 ) {
     fun title(): String =
@@ -24,6 +26,12 @@ data class Card(
     fun bin(): String = if (number.length >= 6) number.take(6) else ""
 
     fun masked(): String = if (number.length >= 4) "•••• " + number.takeLast(4) else number
+
+    /** Renewal date for display, e.g. "15 Mar 2027". */
+    fun renewalDisplay(): String = runCatching {
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(renewal)!!
+        java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.getDefault()).format(date)
+    }.getOrDefault(renewal)
 
     fun grouped(): String = number.chunked(4).joinToString(" ")
 
@@ -38,6 +46,7 @@ data class Card(
         .put("cvv", cvv)
         .put("scheme", scheme)
         .put("rewards", rewards)
+        .put("renewal", renewal)
         .put("note", note)
 
     companion object {
@@ -57,6 +66,7 @@ data class Card(
             cvv = o.optString("cvv"),
             scheme = o.optString("scheme"),
             rewards = o.optString("rewards"),
+            renewal = o.optString("renewal"),
             note = o.optString("note"),
         )
 
