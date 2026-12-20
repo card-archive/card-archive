@@ -6,7 +6,6 @@ import java.util.UUID
 
 data class Card(
     val id: String = UUID.randomUUID().toString(),
-    val owner: String = "",
     val bank: String = "",
     val label: String = "",
     val number: String = "",
@@ -17,6 +16,8 @@ data class Card(
     val rewards: String = "",
     /** yyyy-MM-dd, e.g. when the annual fee renews. */
     val renewal: String = "",
+    /** yyyy-MM-dd when the GigSky eSIM benefit was last used; "" if not yet. */
+    val gigsky: String = "",
     val note: String = "",
 ) {
     fun title(): String =
@@ -28,16 +29,12 @@ data class Card(
     fun masked(): String = if (number.length >= 4) "•••• " + number.takeLast(4) else number
 
     /** Renewal date for display, e.g. "15 Mar 2027". */
-    fun renewalDisplay(): String = runCatching {
-        val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(renewal)!!
-        java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.getDefault()).format(date)
-    }.getOrDefault(renewal)
+    fun renewalDisplay(): String = displayDate(renewal)
 
     fun grouped(): String = number.chunked(4).joinToString(" ")
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
-        .put("owner", owner)
         .put("bank", bank)
         .put("label", label)
         .put("number", number)
@@ -47,9 +44,16 @@ data class Card(
         .put("scheme", scheme)
         .put("rewards", rewards)
         .put("renewal", renewal)
+        .put("gigsky", gigsky)
         .put("note", note)
 
     companion object {
+        /** "2026-12-20" -> "20 Dec 2026". */
+        fun displayDate(iso: String): String = runCatching {
+            val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(iso)!!
+            java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.getDefault()).format(date)
+        }.getOrDefault(iso)
+
         val COMMON_REWARDS = listOf(
             "Cashback", "Groceries", "Dining", "Gas", "Travel", "Airline miles",
             "Hotel", "Online shopping", "Streaming", "Points", "No rewards",
@@ -57,16 +61,16 @@ data class Card(
 
         fun fromJson(o: JSONObject) = Card(
             id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
-            owner = o.optString("owner"),
             bank = o.optString("bank"),
             label = o.optString("label"),
             number = o.optString("number"),
             expiry = o.optString("expiry"),
-            holder = o.optString("holder"),
+            holder = o.optString("holder").ifBlank { o.optString("owner") },
             cvv = o.optString("cvv"),
             scheme = o.optString("scheme"),
             rewards = o.optString("rewards"),
             renewal = o.optString("renewal"),
+            gigsky = o.optString("gigsky"),
             note = o.optString("note"),
         )
 

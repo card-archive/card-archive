@@ -58,6 +58,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contentView: View
     private lateinit var statusText: TextView
     private lateinit var listContainer: LinearLayout
+    private lateinit var filterRow: com.google.android.material.chip.ChipGroup
+
+    /** Owner filter: null = all cards. Remembered across restarts. */
+    private var selectedOwner: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -66,6 +70,7 @@ class MainActivity : AppCompatActivity() {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         store = CardStore(this)
         BinDatabase.preload(this)
+        selectedOwner = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_OWNER, null)
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
         setContentView(buildUi())
         render()
@@ -275,8 +280,13 @@ class MainActivity : AppCompatActivity() {
         }
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        filterRow = com.google.android.material.chip.ChipGroup(this).apply { isSingleLine = true }
         contentView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(android.widget.HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(filterRow)
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(statusText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
             addView(addButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(ScrollView(context).apply { addView(listContainer) },
@@ -315,16 +325,17 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(24), 0, 0)
             })
         }
-        // Group by owner; cards without an owner come last.
-        cards.groupBy { it.owner.trim() }
-            .toSortedMap(compareBy<String>({ it.isEmpty() }, { it.lowercase() }))
-            .forEach { (owner, ownerCards) ->
-                listContainer.addView(TextView(this).apply {
-                    text = owner.ifEmpty { "No owner" }
-                    setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge)
-                    setPadding(0, dp(16), 0, 0)
-                })
-                ownerCards.sortedBy { it.title().lowercase() }.forEach { card -> listContainer.addView(cardRow(card)) }
+        renderOwnerFilter()
+        val shown = cards
+            .filter { selectedOwner == null || ownerKey(it) == selectedOwner }
+            .sortedWith(compareBy<Card>({ it.gigsky.isNotBlank() }, { it.gigsky }, { it.title().lowercase() }))
+        if (shown.isEmpty() && cards.isNotEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = "No cards for this owner."
+                setPadding(0, dp(24), 0, 0)
+            })
+        }
+        shown.forEach { card -> listContainer.addView(cardRow(card)) }
             }
     }
 
@@ -341,6 +352,7 @@ class MainActivity : AppCompatActivity() {
                     card.masked(),
                     card.expiry.takeIf { it.isNotBlank() }?.let { "exp $it" },
                     card.rewards.takeIf { it.isNotBlank() },
+                    if (card.gigsky.isBlank()) "GigSky: not used" else "GigSky: ${Card.displayDate(card.gigsky)}",
                     card.renewal.takeIf { it.isNotBlank() }?.let { "renews ${card.renewalDisplay()}" },
                 )
                     .filterNotNull()
@@ -387,7 +399,6 @@ class MainActivity : AppCompatActivity() {
             }
             body.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
-        row("Owner", card.owner)
         row("Bank", card.bank)
         row("Card", card.label)
         row("Number", card.grouped())
@@ -395,6 +406,7 @@ class MainActivity : AppCompatActivity() {
         row("Name on card", card.holder)
         row("CVV", card.cvv, secret = true)
         row("Rewards", card.rewards)
+        row("GigSky used", if (card.gigsky.isBlank()) "Not yet" else Card.displayDate(card.gigsky))
         row("Renewal date", if (card.renewal.isBlank()) "" else card.renewalDisplay())
         row("Network", card.scheme)
         row("Note", card.note)
@@ -424,7 +436,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), 0)
         }
-        val owner = dropdownField(form, "Owner", card.owner, suggestions { listOf(it.owner, it.holder) })
+        val holder = dropdownField(form, "Name on card (owner)", card.holder, suggestions { listOf(it.holder) })
         val initialBin = BinDatabase.lookup(this, card.number)
         val initialBank = bankSuggestion(card.number)
         val bank = dropdownField(
@@ -451,16 +463,13 @@ class MainActivity : AppCompatActivity() {
         )
         val number = field(form, "Card number", card.grouped(), InputType.TYPE_CLASS_NUMBER)
         val expiry = field(form, "Expiry (MM/YY)", card.expiry, InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE)
-        val holder = field(form, "Name on card", card.holder, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS)
         val cvv = field(form, "CVV (not on the chip, type it in)", card.cvv, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
         val rewards = dropdownField(
             form, "Rewards category", card.rewards,
             (suggestions { listOf(it.rewards) } + Card.COMMON_REWARDS).distinctBy { it.lowercase() },
         )
-        val renewal = field(form, "Renewal date (tap to pick)", card.renewal, InputType.TYPE_NULL)
-        renewal.second.isFocusable = false
-        renewal.second.isCursorVisible = false
-        renewal.second.setOnClickListener { pickDate(renewal.second) }
+        val gigsky = dateField(form, "GigSky used on", card.gigsky)
+        val renewal = dateField(form, "Renewal date", card.renewal)
         val note = field(form, "Note", card.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
         number.second.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789 ")
         fun refreshBankHint() {
@@ -488,10 +497,12 @@ class MainActivity : AppCompatActivity() {
             .setView(ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save", null)
             .setNegativeButton("Cancel", null)
+            .setCancelable(false)
             .create()
+        dialog.setCanceledOnTouchOutside(false)
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                listOf(number, expiry, cvv).forEach { it.first.error = null }
+                listOf(number, expiry, cvv, gigsky, renewal).forEach { it.first.error = null }
 
                 val digits = number.second.text.toString().filter { it.isDigit() }
                 if (!Card.luhnValid(digits)) {
@@ -509,8 +520,18 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
 
+                val gigskyDate = parseDateInput(gigsky.second.text.toString())
+                if (gigskyDate == null) {
+                    gigsky.first.error = "Use ${entryPatternHint()} or \"today\""
+                    return@setOnClickListener
+                }
+                val renewalDate = parseDateInput(renewal.second.text.toString())
+                if (renewalDate == null) {
+                    renewal.first.error = "Use ${entryPatternHint()} or \"today\""
+                    return@setOnClickListener
+                }
+
                 val updated = card.copy(
-                    owner = owner.second.text.toString().trim(),
                     bank = bank.second.text.toString().trim(),
                     scheme = Card.detectScheme(digits).ifBlank { card.scheme },
                     label = label.second.text.toString().trim(),
@@ -519,7 +540,8 @@ class MainActivity : AppCompatActivity() {
                     holder = holder.second.text.toString().trim(),
                     cvv = cvvText,
                     rewards = rewards.second.text.toString().trim(),
-                    renewal = renewal.second.text.toString().trim(),
+                    renewal = renewalDate,
+                    gigsky = gigskyDate,
                     note = note.second.text.toString().trim(),
                 )
                 val newList = if (isNew) cards + updated else cards.map { if (it.id == updated.id) updated else it }
@@ -540,6 +562,38 @@ class MainActivity : AppCompatActivity() {
     private fun suggestions(pick: (Card) -> List<String>): List<String> =
         cards.flatMap(pick).map { it.trim() }.filter { it.isNotEmpty() }
             .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
+
+    private fun ownerKey(card: Card): String = card.holder.trim().ifEmpty { NO_NAME }
+
+    /** Chips at the top: All, then each name on card. Tapping one filters the list and is remembered. */
+    private fun renderOwnerFilter() {
+        filterRow.removeAllViews()
+        val owners = cards.map { ownerKey(it) }.distinctBy { it.lowercase() }
+            .sortedWith(compareBy<String>({ it == NO_NAME }, { it.lowercase() }))
+        // Forget a remembered owner that no longer has cards.
+        if (selectedOwner != null && owners.none { it == selectedOwner }) setOwnerFilter(null, rerender = false)
+        if (owners.size < 2 && selectedOwner == null) {
+            filterRow.visibility = View.GONE
+            return
+        }
+        filterRow.visibility = View.VISIBLE
+        fun chip(label: String, key: String?) = com.google.android.material.chip.Chip(this).apply {
+            text = label
+            isCheckable = true
+            isChecked = selectedOwner == key
+            setOnClickListener { setOwnerFilter(key) }
+        }
+        filterRow.addView(chip("All", null))
+        owners.forEach { key -> filterRow.addView(chip(if (key == NO_NAME) "No name" else key, key)) }
+    }
+
+    private fun setOwnerFilter(key: String?, rerender: Boolean = true) {
+        selectedOwner = key
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().apply {
+            if (key == null) remove(PREF_OWNER) else putString(PREF_OWNER, key)
+        }.apply()
+        if (rerender) render()
+    }
 
     /** Suggested bank: your own earlier card with the same first 6 digits first, else the offline database. */
     private fun bankSuggestion(digits: String): String =
@@ -567,15 +621,75 @@ class MainActivity : AppCompatActivity() {
         return layout to edit
     }
 
-    /** Date picker that writes yyyy-MM-dd into the field; "Clear" empties it. */
+    // ---------- Dates: stored as yyyy-MM-dd, typed in the phone's usual format ----------
+
+    private val usDates: Boolean get() = java.util.Locale.getDefault().country == "US"
+
+    private fun entryPattern(): String = if (usDates) "MM/dd/yyyy" else "dd.MM.yyyy"
+
+    private fun entryPatternHint(): String = if (usDates) "MM/DD/YYYY" else "DD.MM.YYYY"
+
+    private fun isoToEntry(iso: String): String = runCatching {
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(iso)!!
+        java.text.SimpleDateFormat(entryPattern(), java.util.Locale.US).format(date)
+    }.getOrDefault(iso)
+
+    /**
+     * Accepts "today", "2026-12-20", "20.12.2026", "20.12.26" and, with slashes, 12/20/2026 on US phones
+     * or 20/12/2026 elsewhere. Returns yyyy-MM-dd, "" for blank, or null if it can't be read.
+     */
+    private fun parseDateInput(raw: String): String? {
+        val text = raw.trim().lowercase()
+        if (text.isEmpty()) return ""
+        val cal = java.util.Calendar.getInstance()
+        if (text == "today" || text == "heute" || text == "t") return isoOf(cal)
+        val iso = Regex("^(\\d{4})-(\\d{1,2})-(\\d{1,2})$").find(text)
+        val dotted = Regex("^(\\d{1,2})\\.(\\d{1,2})\\.(\\d{2}|\\d{4})$").find(text)
+        val slashed = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{2}|\\d{4})$").find(text)
+        val (y, m, d) = when {
+            iso != null -> Triple(iso.groupValues[1], iso.groupValues[2], iso.groupValues[3])
+            dotted != null -> Triple(dotted.groupValues[3], dotted.groupValues[2], dotted.groupValues[1])
+            slashed != null && usDates -> Triple(slashed.groupValues[3], slashed.groupValues[1], slashed.groupValues[2])
+            slashed != null -> Triple(slashed.groupValues[3], slashed.groupValues[2], slashed.groupValues[1])
+            else -> return null
+        }
+        val year = y.toInt().let { if (y.length == 2) 2000 + it else it }
+        val month = m.toInt()
+        val day = d.toInt()
+        cal.isLenient = false
+        cal.clear()
+        return runCatching {
+            cal.set(year, month - 1, day)
+            cal.time // throws if the date doesn't exist, e.g. 31.02.
+            isoOf(cal)
+        }.getOrNull()
+    }
+
+    private fun isoOf(cal: java.util.Calendar): String =
+        "%04d-%02d-%02d".format(cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH) + 1, cal.get(java.util.Calendar.DAY_OF_MONTH))
+
+    /** Typed date with a calendar button at the end that opens a picker (starting today if empty). */
+    private fun dateField(parent: LinearLayout, hint: String, iso: String): Pair<TextInputLayout, EditText> {
+        val pair = field(
+            parent, "$hint (${entryPatternHint()})", if (iso.isBlank()) "" else isoToEntry(iso),
+            InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_DATE,
+        )
+        pair.first.endIconMode = TextInputLayout.END_ICON_CUSTOM
+        pair.first.endIconDrawable = ContextCompat.getDrawable(this, android.R.drawable.ic_menu_my_calendar)
+        pair.first.endIconContentDescription = "Pick a date"
+        pair.first.setEndIconOnClickListener { pickDate(pair.second) }
+        return pair
+    }
+
     private fun pickDate(edit: EditText) {
         val calendar = java.util.Calendar.getInstance()
-        runCatching {
-            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(edit.text.toString())
-        }.getOrNull()?.let { calendar.time = it }
+        parseDateInput(edit.text.toString())?.takeIf { it.isNotEmpty() }?.let { iso ->
+            runCatching { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(iso) }.getOrNull()
+                ?.let { calendar.time = it }
+        }
         val picker = android.app.DatePickerDialog(
             this,
-            { _, year, month, day -> edit.setText("%04d-%02d-%02d".format(year, month + 1, day)) },
+            { _, year, month, day -> edit.setText(isoToEntry("%04d-%02d-%02d".format(year, month + 1, day))) },
             calendar.get(java.util.Calendar.YEAR),
             calendar.get(java.util.Calendar.MONTH),
             calendar.get(java.util.Calendar.DAY_OF_MONTH),
@@ -642,5 +756,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val CLIP_LABEL = "Card Archive"
+        private const val PREFS = "ui"
+        private const val PREF_OWNER = "owner_filter"
+        private const val NO_NAME = "\u0000none"
     }
 }
